@@ -126,6 +126,21 @@ def evaluate(model, loader, device, objective):
     return float(np.mean(losses)), float(np.mean(snrs))
 
 
+def reset_peak(device) -> None:
+    """Wait for queued GPU work, then restart peak-memory tracking."""
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+        torch.cuda.reset_peak_memory_stats(device)
+
+
+def peak_gib(device) -> float:
+    """Peak allocated memory since the last reset_peak (what the 32 GiB limit counts)."""
+    if device.type != "cuda":
+        return 0.0
+    torch.cuda.synchronize(device)
+    return torch.cuda.max_memory_allocated(device) / 2**30
+
+
 def save_weights(model, path: Path) -> None:
     save_file({k: v.detach().cpu().contiguous() for k, v in model.state_dict().items()}, str(path))
 
@@ -172,6 +187,7 @@ def main() -> None:
 
     seed_everything(args.seed)
     device = torch.device(args.device)
+    gpu_name = torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu"
     args.out.mkdir(parents=True, exist_ok=True)
 
     train_pairs = load_pairs(args.train_manifest, args.train_clean, args.train_noisy)
@@ -225,9 +241,9 @@ def main() -> None:
             print(f"initialised from {args.init_from}")
         (args.out / "config.json").write_text(json.dumps(
             {"args": {k: str(v) for k, v in vars(args).items()}, "model_config": cfg,
-             "parameters": n_params, "torch": torch.__version__,
+             "parameters": n_params, "torch": torch.__version__, "gpu": gpu_name,
              "train_utterances": len(train_pairs)}, indent=2))
-    print(f"parameters: {n_params:,}  train utterances: {len(train_pairs)}  device: {device}")
+    print(f"parameters: {n_params:,}  train utterances: {len(train_pairs)}  device: {device} ({gpu_name})")
 
     log_path = args.out / "log.csv"
     new_log = not log_path.exists()
@@ -236,13 +252,22 @@ def main() -> None:
     if new_log:
         writer.writerow(["epoch", "train_loss", "train_si_snr", "train_stft", "train_pesq_loss",
                          "dev_loss", "dev_si_snr", "lr", "epoch_seconds", "peak_mem_gib"])
+    # Resource log, one row per epoch: which GPU ran it (a resumed job may land on another
+    # type), training vs. dev-evaluation time, and peak allocated memory in each phase.
+    # Summarise with scripts/resources.py.
+    res_path = args.out / "resources.csv"
+    new_res = not res_path.exists()
+    res_log = res_path.open("a", newline="")
+    res_writer = csv.writer(res_log)
+    if new_res:
+        res_writer.writerow(["epoch", "gpu", "steps", "train_seconds", "dev_seconds", "epoch_seconds",
+                             "peak_train_gib", "peak_dev_gib"])
     objective = Objective(args.stft_weight, args.pesq_weight, args.pesq_floor, device)
 
 
     step = 0 if start_epoch == 0 else args.warmup_steps   # no warm-up again after a resume
     for epoch in range(start_epoch, args.epochs):
-        if device.type == "cuda":
-            torch.cuda.reset_peak_memory_stats(device)
+        reset_peak(device)
         t0 = time.time()
         model.train()
         tl, ts, tp, tq = [], [], [], []
@@ -262,19 +287,29 @@ def main() -> None:
             step += 1
             tl.append(loss.item()); ts.append(snr.item()); tp.append(spec.item()); tq.append(pq.item())
 
+        peak_train = peak_gib(device)
+        train_seconds = time.time() - t0
+
+        reset_peak(device)
+        t1 = time.time()
         dev_loss, dev_snr = evaluate(model, dev_loader, device, objective)
+        peak_dev = peak_gib(device)
+        dev_seconds = time.time() - t1
         if not args.overfit:  # overfit check: plain training, no LR decay or early stop
             sched.step(dev_loss)
         seconds = time.time() - t0
         gpu_seconds += seconds
-        peak = torch.cuda.max_memory_allocated(device) / 2**30 if device.type == "cuda" else 0.0
+        peak = max(peak_train, peak_dev)
         lr = opt.param_groups[0]["lr"]
         writer.writerow([epoch, np.mean(tl), np.mean(ts), np.mean(tp), np.mean(tq), dev_loss, dev_snr, lr,
                          round(seconds, 1), round(peak, 3)])
         log.flush()
+        res_writer.writerow([epoch, gpu_name, len(tl), round(train_seconds, 2), round(dev_seconds, 2),
+                             round(seconds, 2), round(peak_train, 3), round(peak_dev, 3)])
+        res_log.flush()
         print(f"epoch {epoch:3d}  train {np.mean(tl):8.3f} (SI-SNR {np.mean(ts):6.2f} dB)  "
               f"dev {dev_loss:8.3f} (SI-SNR {dev_snr:6.2f} dB)  lr {lr:.1e}  "
-              f"{seconds:6.1f}s  peak {peak:.2f} GiB", flush=True)
+              f"{seconds:6.1f}s (train {train_seconds:.0f}s)  peak {peak:.2f} GiB", flush=True)
 
         if dev_loss < best:
             best, bad_epochs = dev_loss, 0
@@ -289,6 +324,7 @@ def main() -> None:
             break
 
     log.close()
+    res_log.close()
     print(f"best dev loss {best:.3f}; total training time {gpu_seconds / 3600:.2f} GPU-hours")
 
 

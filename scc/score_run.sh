@@ -12,8 +12,11 @@
 #
 # It copies cli/submission/model.py to runs/RUN/model.py, sets CONFIG to the
 # run's settings there (the real CONFIG is not touched), then runs enhance.py,
-# evaluate.py (noisy and clean inputs) and score.py. Outputs:
-#   preds/RUN, preds/RUN_clean, reports/RUN.json, reports/RUN_clean.json, reports/RUN_score.txt
+# evaluate.py (noisy and clean inputs), score.py, and finally
+# scripts/clean_input_test.py (clean-input preservation, output peak/clipping/DC,
+# and edge inputs). Outputs:
+#   preds/RUN, preds/RUN_clean, reports/RUN.json, reports/RUN_clean.json, reports/RUN_score.txt,
+#   reports/RUN_clean_test.md   (the script exits with an error if a clean-input check fails)
 set -euo pipefail
 
 RUN=$1; shift
@@ -38,3 +41,5 @@ for kind in noisy clean; do
 done
 python score.py --noisy-report "../reports/$RUN.json" --clean-report "../reports/${RUN}_clean.json" \
     | tee "../reports/${RUN}_score.txt"
+cd ..
+python scripts/clean_input_test.py "$RUN"
