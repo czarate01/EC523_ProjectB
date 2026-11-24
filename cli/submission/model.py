@@ -967,13 +967,22 @@ class CourseEnhancer(nn.Module):
                              'for the LSTM use bidirectional=True')
         if bidirectional and (lookahead != 0 or conformer):
             raise ValueError('bidirectional LSTM cannot be combined with lookahead or conformer')
-
+        if config.get('use_clstm', False) and (conformer or lookahead != 0):
+            raise ValueError('use_clstm works only with the causal complex LSTM or bidirectional=True')
         if conformer:
             feat = self.model.tranform.out_features          # 1024
             self.model.enhance = ConformerBottleneck(feat, lookahead=lookahead)
             self.model.tranform = nn.Identity()              # proj_out already maps back to 1024
         elif lookahead > 0:
             self.model.enhance = DelayedLSTM(self.model.enhance, delay=lookahead)
+        elif bidirectional and self.model.use_clstm:
+            # bidirectional DCCRN-CL: two complex LSTM layers that read the whole utterance
+            # (DCCRN's own class hard-codes bidirectional=False, so we build them here)
+            units = self.model.rnn_units                     # 142 matches the causal CL's size
+            feat = self.model.kernel_num[-1] * (self.model.fft_len // 2 ** len(self.model.kernel_num))   # 256 x 4 = 1024 (same as DCCRN)
+            self.model.enhance = nn.Sequential(
+                NavieComplexLSTM(feat, units, bidirectional=True),
+                NavieComplexLSTM(2 * units, units, bidirectional=True, projection_dim=feat))
         elif bidirectional:
             units = self.model.rnn_units
             feat = self.model.tranform.out_features

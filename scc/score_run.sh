@@ -9,6 +9,9 @@
 #   bash scc/score_run.sh blstm_r2    bidirectional=True rnn_units=142
 #   bash scc/score_run.sh conf_causal conformer=True lookahead=0
 #   bash scc/score_run.sh conf_full   conformer=True lookahead=-1
+#   bash scc/score_run.sh cl_r2       use_clstm=True "kernel_num=[32, 64, 128, 256, 256, 256]"
+#   bash scc/score_run.sh bcl_r2      use_clstm=True "kernel_num=[32, 64, 128, 256, 256, 256]" bidirectional=True rnn_units=142
+#   
 #
 # It copies cli/submission/model.py to runs/RUN/model.py, sets CONFIG to the
 # run's settings there (the real CONFIG is not touched), then runs enhance.py,
